@@ -3,12 +3,12 @@ name = "mc-gamertime-api"
 version = "0.6.0"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi==0.163.1",
+    "fastapi==0.165.0",
     "bcrypt==5.0.0",
-    "httpx==0.28.1",
+    "httpx==0.29.0",
     "python-ulid==4.2.0",
-    "pillow>=12.3.0",
-    "pydantic==2.14.3",
+    "pillow>=13.0.0",
+    "pydantic==2.14.4",
     "starlette==1.10.0",
     "anyio==4.16.0",
     "cryptography==50.0.2",
@@ -26,26 +26,26 @@ dependencies = [
 # or container-only one goes in its group (`uv add --group aws <pkg>`).
 [dependency-groups]
 aws = [
-    "boto3==1.44.4",
+    "boto3==1.44.13",
     "mangum==0.22.0",
 ]
 selfhost = [
-    "uvicorn==0.54.0",
+    "uvicorn==0.55.0",
 ]
 dev = [
     "pytest",
     "pytest-mock",
-    "ruff>=0.16.6",
-    "moto[dynamodb]>=5.2.3",
+    "ruff>=0.17.6",
+    "moto[dynamodb]>=5.2.6",
     "pytest-cov>=7.1.0",
-    "ty>=0.0.79",
+    "ty>=0.0.113",
 ]
 
 [tool.uv]
 # Floor for local uv (an older uv rewrites uv.lock on `uv run`) and the exact
 # version CI installs (setup-uv `resolution-strategy: lowest`). Renovate bumps it
 # together with the uv image in the Dockerfile.
-required-version = ">=0.13.4"
+required-version = ">=0.13.10"
 # Local dev and tests get every runtime set: tests import boto3 (moto) and the
 # dev server runs uvicorn.
 default-groups = ["dev", "aws", "selfhost"]

@@ -33,7 +33,7 @@ repos:
       - id: mixed-line-ending
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.3
+    rev: v0.17.6
     hooks:
       - id: ruff
         args: ["--fix"]
@@ -42,7 +42,7 @@ repos:
         files: "^api/"
 
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: v1.31.1
+    rev: v1.33.1
     hooks:
       - id: zizmor
         # Same bar as the CI step in ci.yml.
@@ -83,6 +83,6 @@ repos:
       - id: actionlint
 
   - repo: https://github.com/antonbabenko/pre-commit-terraform
-    rev: v1.109.2
+    rev: v1.109.5
     hooks:
       - id: terraform_fmt

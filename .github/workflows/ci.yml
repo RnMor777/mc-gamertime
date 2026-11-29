@@ -89,7 +89,7 @@ jobs:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The floor in api/pyproject.toml, so CI, devs and the Dockerfile
           # all run the same uv instead of whatever is newest today.
@@ -216,7 +216,7 @@ jobs:
       - name: Upload lockfile results
         if: always() && hashFiles('trivy-fs.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@cdf488f595d80d6e07e03d4674febd5ab45fa938 # v4.37.9
+        uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
         with:
           sarif_file: trivy-fs.sarif
           category: trivy-fs
@@ -317,7 +317,7 @@ jobs:
 
       - name: Install uv
         if: needs.changes.outputs.api == 'true'
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # The floor in api/pyproject.toml, so CI, devs and the Dockerfile
           # all run the same uv instead of whatever is newest today.
@@ -349,7 +349,7 @@ jobs:
       # injection, over-broad permissions). Only when they change.
       - name: zizmor
         if: needs.changes.outputs.workflows == 'true'
-        uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
           min-severity: medium
