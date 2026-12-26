@@ -80,6 +80,8 @@ def test_safe_redirect_path():
     assert safe_redirect_path("/log?tab=1") == "/log?tab=1"
     assert safe_redirect_path("https://evil.com") == "/"
     assert safe_redirect_path("//evil.com") == "/"
+    assert safe_redirect_path("/\\evil.com") == "/"
+    assert safe_redirect_path("/foo\r\nSet-Cookie: a=1") == "/"
     assert safe_redirect_path("javascript:alert(1)") == "/"
 
 
@@ -106,8 +108,20 @@ def test_check_is_admin():
     # Existing users present
     existing = [{"pk": "admin"}]
     assert _check_is_admin({}, config, existing) is False
-    assert _check_is_admin({"email": "admin@example.com"}, config, existing) is True
-    assert _check_is_admin({"email": "other@example.com"}, config, existing) is False
+    # Unverified email must NOT grant admin
+    assert _check_is_admin({"email": "admin@example.com"}, config, existing) is False
+    assert (
+        _check_is_admin({"email": "admin@example.com", "email_verified": False}, config, existing)
+        is False
+    )
+    assert (
+        _check_is_admin({"email": "admin@example.com", "email_verified": True}, config, existing)
+        is True
+    )
+    assert (
+        _check_is_admin({"email": "other@example.com", "email_verified": True}, config, existing)
+        is False
+    )
     assert _check_is_admin({"groups": ["other", "boardgame-admins"]}, config, existing) is True
     assert _check_is_admin({"roles": ["boardgame-admins"]}, config, existing) is True
     assert _check_is_admin({"groups": ["other"]}, config, existing) is False
@@ -196,9 +210,15 @@ def test_resolve_or_provision_user(fake_db):
     assert db_bob is not None
     assert db_bob.get("personalLibraryId") != db_u.get("personalLibraryId")
 
-    # 3. Subsequent user matching admin email gets admin
+    # 3. Subsequent user matching verified admin email gets admin
     user3 = resolve_or_provision_user(
-        {"sub": "sub-3", "email": "lead@example.com", "name": "Leader"}, config
+        {
+            "sub": "sub-3",
+            "email": "lead@example.com",
+            "email_verified": True,
+            "name": "Leader",
+        },
+        config,
     )
     assert user3.role == "admin"
 
@@ -421,3 +441,188 @@ def test_oidc_callback_route(monkeypatch, fake_db):
         assert resp.status_code == 303
         assert resp.headers["location"] == "/catalog"
         assert "token" in resp.cookies
+
+
+def test_oidc_prevents_username_and_unverified_email_account_takeover(fake_db):
+    from lib.db.users import put_user
+
+    # Seed an existing local admin account without oidcSub
+    put_user(
+        {
+            "pk": "admin",
+            "displayName": "Local Admin",
+            "role": "admin",
+            "email": "admin@example.com",
+            "passwordHash": "$2b$12$GbFii5cNI8tI3Nk8JKwPtOpAEYYup.F0BX8clhunPI87tXCCL0eIG",
+        }
+    )
+    config = {"default_role": "normal", "admin_emails": [], "admin_group": None}
+
+    # Attacker tries preferred_username="admin" -> must NOT hijack local admin
+    attacker = resolve_or_provision_user(
+        {"sub": "attacker-sub-1", "preferred_username": "admin", "name": "Evil"}, config
+    )
+    assert attacker.sub == "admin_2"
+    assert attacker.role == "normal"
+    admin_row = get_user("admin")
+    assert admin_row is not None
+    assert admin_row.get("oidcSub") is None
+
+    # Attacker tries unverified email="admin@example.com" -> must NOT hijack local admin
+    attacker2 = resolve_or_provision_user(
+        {
+            "sub": "attacker-sub-2",
+            "email": "admin@example.com",
+            "email_verified": False,
+            "name": "Evil 2",
+        },
+        config,
+    )
+    assert attacker2.sub != "admin"
+    assert attacker2.role == "normal"
+    admin_row = get_user("admin")
+    assert admin_row is not None
+    assert admin_row.get("oidcSub") is None
+
+    # Legitimate user with verified email links cleanly
+    legit = resolve_or_provision_user(
+        {
+            "sub": "legit-admin-sub",
+            "email": "admin@example.com",
+            "email_verified": True,
+            "name": "Local Admin",
+        },
+        config,
+    )
+    assert legit.sub == "admin"
+    assert legit.role == "admin"
+    admin_row = get_user("admin")
+    assert admin_row is not None
+    assert admin_row["oidcSub"] == "legit-admin-sub"
+
+
+def test_oidc_id_token_verification_fails_closed_on_invalid_signature_or_alg(monkeypatch, fake_db):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("OIDC_ENABLED", "true")
+    monkeypatch.setenv("OIDC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("OIDC_ISSUER_URL", "https://auth.example.com")
+    monkeypatch.setenv("OIDC_AUTH_URL", "https://auth.example.com/authorize")
+    monkeypatch.setenv("OIDC_TOKEN_URL", "https://auth.example.com/token")
+    monkeypatch.setenv("OIDC_JWKS_URL", "https://auth.example.com/jwks")
+
+    priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_key = priv_key.public_key()
+    other_priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    state = "state-abc"
+    nonce = "nonce-abc"
+    state_cookie = jwt.encode(
+        {"state": state, "nonce": nonce, "cv": "cv-abc", "rd": "/"},
+        _get_secret(),
+        algorithm="HS256",
+    )
+    req = MagicMock()
+    req.base_url = "http://localhost:8000"
+    req.cookies = {"oidc_state": state_cookie}
+
+    fake_signing_key = MagicMock()
+    fake_signing_key.key = pub_key
+    fake_jwks_client = MagicMock()
+    fake_jwks_client.get_signing_key_from_jwt.return_value = fake_signing_key
+
+    # 1. Forged signature (signed with different RSA key) must fail closed with 401
+    forged_token = jwt.encode(
+        {"sub": "victim", "aud": "test-client", "iss": "https://auth.example.com", "nonce": nonce},
+        other_priv_key,
+        algorithm="RS256",
+    )
+    mock_token_resp = MagicMock(status_code=200)
+    mock_token_resp.json.return_value = {"access_token": "acc", "id_token": forged_token}
+
+    with (
+        patch("httpx.post", return_value=mock_token_resp),
+        patch("jwt.PyJWKClient", return_value=fake_jwks_client),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        process_oidc_callback(req, "code-1", state)
+    assert exc_info.value.status_code == 401
+
+    # 2. Missing nonce in otherwise valid RS256 token must fail with 400
+    no_nonce_token = jwt.encode(
+        {"sub": "user-1", "aud": "test-client", "iss": "https://auth.example.com"},
+        priv_key,
+        algorithm="RS256",
+    )
+    mock_token_resp.json.return_value = {"access_token": "acc", "id_token": no_nonce_token}
+    with (
+        patch("httpx.post", return_value=mock_token_resp),
+        patch("jwt.PyJWKClient", return_value=fake_jwks_client),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        process_oidc_callback(req, "code-1", state)
+    assert exc_info.value.status_code == 400
+
+    # 3. Valid RS256 token with matching iss, aud, nonce succeeds
+    valid_token = jwt.encode(
+        {
+            "sub": "user-1",
+            "aud": "test-client",
+            "iss": "https://auth.example.com",
+            "nonce": nonce,
+            "name": "Verified User",
+        },
+        priv_key,
+        algorithm="RS256",
+    )
+    mock_token_resp.json.return_value = {"access_token": "acc", "id_token": valid_token}
+    with (
+        patch("httpx.post", return_value=mock_token_resp),
+        patch("jwt.PyJWKClient", return_value=fake_jwks_client),
+    ):
+        auth_user, target_rd = process_oidc_callback(req, "code-1", state)
+        assert auth_user.displayName == "Verified User"
+        assert target_rd == "/"
+
+
+def test_local_login_for_oidc_user_returns_401_not_500(fake_db):
+    config = {"default_role": "normal", "admin_emails": [], "admin_group": None}
+    resolve_or_provision_user(
+        {"sub": "oidc-only-sub", "preferred_username": "oidcuser", "name": "OIDC User"}, config
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    resp = client.post(
+        "/api/auth/login",
+        json={"username": "oidcuser", "password": "somepassword123"},
+        headers=ORIGIN,
+    )
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "Invalid credentials"
+
+
+def test_oidc_callback_does_not_reflect_raw_errors(monkeypatch, fake_db):
+    monkeypatch.setenv("OIDC_ENABLED", "true")
+    monkeypatch.setenv("OIDC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("OIDC_AUTH_URL", "https://auth.example.com/authorize")
+    monkeypatch.setenv("OIDC_TOKEN_URL", "https://auth.example.com/token")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    # Arbitrary untrusted error string is sanitized to sso_failed
+    resp = client.get(
+        "/api/auth/oidc/callback?error=Visit%20https://evil.com",
+        headers=ORIGIN,
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/login?error=sso_failed"
+
+    # Missing state cookie -> fixed error code, no internal detail reflection
+    resp = client.get(
+        "/api/auth/oidc/callback?code=abc&state=xyz",
+        headers=ORIGIN,
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == "/login?error=sso_failed"

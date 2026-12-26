@@ -81,8 +81,11 @@ data "aws_iam_policy_document" "s3_cloudfront" {
 
     actions = ["s3:GetObject"]
     resources = concat(
-      # Table dumps from scripts/export-tables.py — never web-servable.
-      ["${aws_s3_bucket.web.arn}/exports/*"],
+      # Table dumps from scripts/export-tables.py and PDF rulebooks — never web-servable.
+      [
+        "${aws_s3_bucket.web.arn}/exports/*",
+        "${aws_s3_bucket.web.arn}/rulebooks/*",
+      ],
       # Uploaded media is served by the API behind require_auth. CloudFront
       # routes these prefixes to Lambda, so it has no reason to read them from
       # S3; denying it means a future behaviour change cannot silently make

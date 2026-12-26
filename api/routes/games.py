@@ -8,7 +8,7 @@ from xml.etree.ElementTree import ParseError
 
 import httpx
 from defusedxml import DefusedXmlException
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, field_validator
 from ulid import ULID
@@ -35,11 +35,13 @@ from lib.db.libraries import (
 )
 from lib.db.recs import list_recs
 from lib.db.results import list_results
+from lib.rate_limit import limiter
 from lib.storage import (
     EXT_BY_CONTENT_TYPE,
     MAX_RULEBOOK_BYTES,
     build_upload_url,
     get_object_base_url,
+    is_local_storage,
     make_rulebooks_client,
     make_s3_client,
 )
@@ -56,6 +58,15 @@ router = APIRouter()
 _s3 = make_s3_client()
 _BUCKET = os.environ.get("S3_BUCKET", "")
 _OBJECT_BASE_URL = get_object_base_url()
+MAX_RULEBOOKS_PER_GAME = 10
+
+
+def _rulebook_storage_key(game_id: str, rulebook_id: str) -> str:
+    # Local mode already writes into /data/rulebooks; on S3, namespace under
+    # rulebooks/ so the bucket policy can explicitly deny CloudFront direct reads.
+    if is_local_storage():
+        return f"{game_id}/{rulebook_id}.pdf"
+    return f"rulebooks/{game_id}/{rulebook_id}.pdf"
 
 
 class UploadImageBody(BaseModel):
@@ -366,7 +377,13 @@ def _call_bgg(fn: Callable[[Any], Any], arg: Any) -> Any:
 
 
 @router.post("/upload")
-def upload_game_image(body: UploadImageBody, _: Annotated[AuthUser, Depends(require_write)]):
+@limiter.limit("30/minute")
+def upload_game_image(
+    request: Request,
+    response: Response,
+    body: UploadImageBody,
+    _: Annotated[AuthUser, Depends(require_write)],
+):
     # Declared before /{game_id} routes to prevent path-param shadowing.
     if body.contentType not in EXT_BY_CONTENT_TYPE:
         raise HTTPException(status_code=422, detail="Unsupported content type")
@@ -514,9 +531,11 @@ def delete_game_expansion(
 
 
 @router.post("/{game_id}/rulebooks", status_code=201)
+@limiter.limit("10/minute")
 async def upload_game_rulebook(
     game_id: str,
     request: Request,
+    response: Response,
     user: Annotated[AuthUser, Depends(require_write)],
     filename: str = "rulebook.pdf",
     name: str | None = None,
@@ -525,6 +544,13 @@ async def upload_game_rulebook(
     if not existing:
         raise HTTPException(status_code=404, detail="Game not found")
     _require_game_write_access(existing, user)
+
+    existing_rulebooks = list(existing.get("rulebooks") or [])
+    if len(existing_rulebooks) >= MAX_RULEBOOKS_PER_GAME:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum of {MAX_RULEBOOKS_PER_GAME} rulebooks per game reached",
+        )
 
     content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     if content_type and content_type not in ("application/pdf", "application/octet-stream"):
@@ -557,7 +583,7 @@ async def upload_game_rulebook(
     display_name = (name or "").strip() or default_title
 
     rulebook_id = str(ULID())
-    key = f"{game_id}/{rulebook_id}.pdf"
+    key = _rulebook_storage_key(game_id, rulebook_id)
     make_rulebooks_client().put_object(
         Bucket=_BUCKET,
         Key=key,
@@ -573,9 +599,8 @@ async def upload_game_rulebook(
         "size": len(pdf_bytes),
         "uploadedAt": datetime.now(UTC).isoformat(),
     }
-    rulebooks = list(existing.get("rulebooks") or [])
-    rulebooks.append(new_rulebook)
-    updated = {**existing, "rulebooks": rulebooks}
+    existing_rulebooks.append(new_rulebook)
+    updated = {**existing, "rulebooks": existing_rulebooks}
     put_game(updated)
     return {k: v for k, v in updated.items() if k != "favorites"}
 
@@ -596,7 +621,7 @@ def get_game_rulebook_file(
     if target is None:
         raise HTTPException(status_code=404, detail="Rulebook not found")
 
-    key = f"{game_id}/{rulebook_id}.pdf"
+    key = _rulebook_storage_key(game_id, rulebook_id)
     try:
         obj = make_rulebooks_client().get_object(Bucket=_BUCKET, Key=key)
     except _NOT_FOUND_ERRORS:
@@ -637,7 +662,9 @@ def delete_game_rulebook(
     }
     put_game(updated)
     with contextlib.suppress(Exception):
-        make_rulebooks_client().delete_object(Bucket=_BUCKET, Key=f"{game_id}/{rulebook_id}.pdf")
+        make_rulebooks_client().delete_object(
+            Bucket=_BUCKET, Key=_rulebook_storage_key(game_id, rulebook_id)
+        )
 
 
 @router.delete("/{game_id}", status_code=204)
@@ -662,12 +689,18 @@ def delete_game_route(game_id: str, user: Annotated[AuthUser, Depends(require_wr
         rb_id = rb.get("id")
         if rb_id:
             with contextlib.suppress(Exception):
-                make_rulebooks_client().delete_object(Bucket=_BUCKET, Key=f"{game_id}/{rb_id}.pdf")
+                make_rulebooks_client().delete_object(
+                    Bucket=_BUCKET, Key=_rulebook_storage_key(game_id, rb_id)
+                )
     delete_game(game_id)
 
 
 @router.post("/{game_id}/favorite", status_code=204)
 def add_game_favorite(game_id: str, user: Annotated[AuthUser, Depends(require_auth)]):
+    existing = get_game(game_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Game not found")
+    _require_game_read_access(existing, user)
     try:
         add_favourite(game_id, user.sub)
     except GameNotFoundError:
@@ -676,6 +709,10 @@ def add_game_favorite(game_id: str, user: Annotated[AuthUser, Depends(require_au
 
 @router.delete("/{game_id}/favorite", status_code=204)
 def remove_game_favorite(game_id: str, user: Annotated[AuthUser, Depends(require_auth)]):
+    existing = get_game(game_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Game not found")
+    _require_game_read_access(existing, user)
     try:
         remove_favourite(game_id, user.sub)
     except GameNotFoundError:

@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import time
 import urllib.parse
 from datetime import UTC, datetime, timedelta
@@ -42,6 +43,7 @@ TIMING_HASH = "$2b$12$GbFii5cNI8tI3Nk8JKwPtOpAEYYup.F0BX8clhunPI87tXCCL0eIG"
 _INLINE_DELAY_CEILING = 4  # seconds — absorb waits this short server-side via sleep
 _BACKOFF_CAP = 300  # seconds — max required wait between attempts (5 min)
 _RESET_WINDOW = timedelta(hours=1)  # failures older than this no longer count
+_SAFE_OIDC_ERROR_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 class LoginBody(BaseModel):
@@ -130,8 +132,9 @@ def oidc_callback(
         raise HTTPException(status_code=404, detail="OIDC SSO is not enabled")
     if error:
         _log.warning("OIDC provider returned error: %s (%s)", error, error_description)
+        safe_error = error if _SAFE_OIDC_ERROR_RE.match(error) else "sso_failed"
         redirect_resp = RedirectResponse(
-            f"/login?error={urllib.parse.quote(error)}", status_code=303
+            f"/login?error={urllib.parse.quote(safe_error)}", status_code=303
         )
         redirect_resp.delete_cookie(
             key="oidc_state", path="/", secure=_cookie_is_secure(request), samesite="lax"
@@ -148,9 +151,8 @@ def oidc_callback(
     try:
         auth_user, target_redirect = process_oidc_callback(request, code, state)
     except HTTPException as exc:
-        redirect_resp = RedirectResponse(
-            f"/login?error={urllib.parse.quote(str(exc.detail))}", status_code=303
-        )
+        _log.warning("OIDC callback failed (%s): %s", exc.status_code, exc.detail)
+        redirect_resp = RedirectResponse("/login?error=sso_failed", status_code=303)
         redirect_resp.delete_cookie(
             key="oidc_state", path="/", secure=_cookie_is_secure(request), samesite="lax"
         )
@@ -204,25 +206,27 @@ def login(request: Request, body: LoginBody, response: Response):
             # revisit if login abuse ever shows up in the bill.
             time.sleep(wait)
 
-    # bcrypt raises above 72 bytes instead of truncating. Such a password can
-    # never match a stored hash (every write path enforces the same limit), so
-    # treat it as a wrong password rather than letting it 500 — and keep it on
-    # the same code path so it stays indistinguishable to an attacker.
+    # bcrypt raises above 72 bytes instead of truncating, and also raises
+    # ValueError on non-bcrypt sentinel hashes (e.g. "$disabled$oidc" for
+    # OIDC-provisioned accounts). Treat both as a wrong password on the same
+    # code path so they never 500 or act as a username oracle.
     password_usable = password_within_bcrypt_limit(body.password)
+    stored_hash = user.get("passwordHash", "") if user is not None else ""
+    has_usable_hash = isinstance(stored_hash, str) and stored_hash.startswith(
+        ("$2a$", "$2b$", "$2y$")
+    )
     if (
         user is None
         or not password_usable
-        or not bcrypt.checkpw(body.password.encode(), user["passwordHash"].encode())
+        or not has_usable_hash
+        or not bcrypt.checkpw(body.password.encode(), stored_hash.encode())
     ):
-        if user is None:
-            # Dummy hash so an unknown username costs the same as a known one.
-            # Skipped for an over-long password, which bcrypt refuses outright:
-            # that branch never touched a real hash either, so the two remain
-            # indistinguishable, and the length is a property of the request
-            # rather than of whether the account exists.
-            if password_usable:
-                bcrypt.checkpw(body.password.encode(), TIMING_HASH.encode())
-        else:
+        if (user is None or not has_usable_hash) and password_usable:
+            # Dummy hash so an unknown or OIDC-only username costs the same as
+            # a local account. Skipped for an over-long password, which bcrypt
+            # refuses outright.
+            bcrypt.checkpw(body.password.encode(), TIMING_HASH.encode())
+        if user is not None:
             record_failed_login(user["pk"], now.isoformat())
         log_security_event("auth.login.failed", username=body.username, ip=client_ip(request))
         raise HTTPException(status_code=401, detail="Invalid credentials")

@@ -28,6 +28,22 @@ _DEFAULT_SCOPES = "openid email profile"
 _DEFAULT_BUTTON_LABEL = "Sign in with SSO"
 _DEFAULT_ROLE = "normal"
 
+# Asymmetric algorithms permitted for JWKS-verified OIDC ID tokens.
+# HS* symmetric algorithms are intentionally excluded to prevent algorithm
+# confusion against public JWKS keys.
+_ALLOWED_ID_TOKEN_ALGS = [
+    "RS256",
+    "RS384",
+    "RS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "PS256",
+    "PS384",
+    "PS512",
+    "EdDSA",
+]
+
 
 def is_oidc_enabled() -> bool:
     """Whether OIDC single sign-on is enabled."""
@@ -117,7 +133,7 @@ def get_discovery_document(issuer_url: str) -> dict[str, Any]:
         _log.error("Failed to fetch OIDC discovery document from %s: %s", discovery_url, exc)
         raise HTTPException(
             status_code=502,
-            detail=f"Failed to fetch OIDC discovery document: {exc}",
+            detail="Failed to fetch OIDC discovery document",
         ) from exc
 
 
@@ -127,10 +143,13 @@ def get_oidc_endpoints(config: dict[str, Any]) -> dict[str, str]:
     token_url = config.get("token_url")
     userinfo_url = config.get("userinfo_url")
     jwks_url = config.get("jwks_url")
+    issuer: str | None = config.get("issuer_url") or None
 
     issuer_url = config.get("issuer_url", "")
     if issuer_url and not (auth_url and token_url):
         doc = get_discovery_document(issuer_url)
+        if "issuer" in doc:
+            issuer = str(doc["issuer"])
         if not auth_url and "authorization_endpoint" in doc:
             auth_url = str(doc["authorization_endpoint"])
         if not token_url and "token_endpoint" in doc:
@@ -154,6 +173,8 @@ def get_oidc_endpoints(config: dict[str, Any]) -> dict[str, str]:
         endpoints["userinfo_endpoint"] = userinfo_url
     if jwks_url:
         endpoints["jwks_uri"] = jwks_url
+    if issuer:
+        endpoints["issuer"] = issuer
     return endpoints
 
 
@@ -163,6 +184,14 @@ def build_redirect_uri(request: Request, config: dict[str, Any]) -> str:
         return str(config["redirect_uri"])
     base_url = get_settings().get("appBaseUrl") or os.environ.get("APP_BASE_URL")
     if not base_url:
+        # Only fall back to the client-supplied Host header on selfhost (LAN
+        # threat model). On cloud deployments, fail closed rather than building
+        # a redirect_uri from a spoofable Host header.
+        if os.environ.get("SECRETS_PROVIDER", "env") != "env":
+            raise HTTPException(
+                status_code=500,
+                detail="OIDC redirect URI is not configured",
+            )
         base_url = str(request.base_url).rstrip("/")
     return f"{base_url.rstrip('/')}/api/auth/oidc/callback"
 
@@ -172,9 +201,17 @@ def safe_redirect_path(path: str | None) -> str:
     if not path:
         return "/"
     path = path.strip()
-    if path.startswith("/") and not path.startswith("//"):
-        return path
-    return "/"
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or "\\" in path
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+    ):
+        return "/"
+    parsed = urllib.parse.urlsplit(path)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return path
 
 
 def create_authorization_url(request: Request) -> tuple[str, str]:
@@ -240,7 +277,8 @@ def _check_is_admin(
     if config.get("default_role") == "admin":
         return True
     email = claims.get("email")
-    if email and isinstance(email, str):
+    email_verified = claims.get("email_verified") is True
+    if email and isinstance(email, str) and email_verified:
         admin_emails = config.get("admin_emails", [])
         if email.strip().lower() in admin_emails:
             return True
@@ -256,10 +294,11 @@ def _check_is_admin(
 
 
 def resolve_or_provision_user(claims: dict[str, Any], config: dict[str, Any]) -> AuthUser:
-    """Match existing user by OIDC sub, email, or username; or auto-provision new user."""
+    """Match existing user by OIDC sub or verified email; or auto-provision new user."""
     sub = str(claims["sub"])
     raw_email = claims.get("email")
     email = raw_email.strip() if isinstance(raw_email, str) else None
+    email_verified = claims.get("email_verified") is True
 
     preferred_username = claims.get("preferred_username")
     all_users = list_users()
@@ -271,28 +310,15 @@ def resolve_or_provision_user(claims: dict[str, Any], config: dict[str, Any]) ->
             matched_user = u
             break
 
-    # 2. Match by email
-    if matched_user is None and email:
+    # 2. Match by verified email only — unverified emails must never link to
+    #    an existing account (prevents account takeover on IdPs with
+    #    user-editable or unverified email claims).
+    if matched_user is None and email and email_verified:
         for u in all_users:
             u_email = u.get("email")
             if isinstance(u_email, str) and u_email.strip().lower() == email.lower():
                 matched_user = u
                 break
-
-    # 3. Match by preferred_username if present
-    if matched_user is None and preferred_username and isinstance(preferred_username, str):
-        clean_pref = _sanitize_username(preferred_username)
-        u = get_user(clean_pref)
-        if u is not None:
-            user_sub = u.get("oidcSub")
-            user_email = u.get("email")
-            matches_email = (
-                isinstance(user_email, str) and user_email.strip().lower() == email.lower()
-                if email
-                else False
-            )
-            if not user_sub or matches_email:
-                matched_user = u
 
     should_be_admin = _check_is_admin(claims, config, all_users)
 
@@ -410,48 +436,53 @@ def process_oidc_callback(request: Request, code: str, state: str) -> tuple[Auth
         if resp.status_code != 200:
             _log.error("OIDC token exchange failed (%s): %s", resp.status_code, resp.text)
             raise HTTPException(
-                status_code=400, detail=f"Token exchange failed from identity provider: {resp.text}"
+                status_code=400, detail="Token exchange failed from identity provider"
             )
         tokens = resp.json()
     except httpx.HTTPError as exc:
         _log.error("OIDC token request HTTP error: %s", exc)
         raise HTTPException(
-            status_code=502, detail=f"Failed to connect to identity provider: {exc}"
+            status_code=502, detail="Failed to connect to identity provider"
         ) from exc
 
     access_token = tokens.get("access_token")
     id_token = tokens.get("id_token")
+    expected_nonce = state_payload.get("nonce", "")
 
     claims: dict[str, Any] = {}
-    if id_token:
-        try:
-            jwks_uri = endpoints.get("jwks_uri")
-            if jwks_uri:
-                try:
-                    jwks_client = jwt.PyJWKClient(jwks_uri)
-                    signing_key = jwks_client.get_signing_key_from_jwt(id_token)
-                    decoded_id = jwt.decode(
-                        id_token,
-                        signing_key.key,
-                        algorithms=["RS256", "ES256", "HS256"],
-                        audience=config["client_id"],
-                        options={"verify_exp": True},
-                    )
-                except Exception:
-                    decoded_id = jwt.decode(id_token, options={"verify_signature": False})
-            else:
-                decoded_id = jwt.decode(id_token, options={"verify_signature": False})
-            claims.update(decoded_id)
-        except Exception as exc:
-            _log.warning("Failed to parse id_token: %s", exc)
+    id_token_sub: str | None = None
+    jwks_uri = endpoints.get("jwks_uri")
+    expected_issuer = endpoints.get("issuer")
 
-    expected_nonce = state_payload.get("nonce", "")
-    if (
-        "nonce" in claims
-        and expected_nonce
-        and not hmac.compare_digest(str(claims["nonce"]), str(expected_nonce))
-    ):
-        raise HTTPException(status_code=400, detail="OIDC nonce mismatch")
+    if id_token and jwks_uri:
+        try:
+            jwks_client = jwt.PyJWKClient(jwks_uri)
+            signing_key = jwks_client.get_signing_key_from_jwt(id_token)
+            decode_kwargs: dict[str, Any] = {
+                "algorithms": _ALLOWED_ID_TOKEN_ALGS,
+                "audience": config["client_id"],
+                "options": {"verify_exp": True, "verify_iss": bool(expected_issuer)},
+            }
+            if expected_issuer:
+                decode_kwargs["issuer"] = expected_issuer
+            decoded_id = jwt.decode(id_token, signing_key.key, **decode_kwargs)
+        except Exception as exc:
+            _log.warning("OIDC id_token verification failed: %s", exc)
+            raise HTTPException(status_code=401, detail="Invalid OIDC ID token") from exc
+
+        if expected_nonce:
+            token_nonce = decoded_id.get("nonce")
+            if not isinstance(token_nonce, str) or not hmac.compare_digest(
+                token_nonce, str(expected_nonce)
+            ):
+                raise HTTPException(status_code=400, detail="OIDC nonce mismatch")
+
+        if decoded_id.get("sub"):
+            id_token_sub = str(decoded_id["sub"])
+        claims.update(decoded_id)
+    elif id_token and not endpoints.get("userinfo_endpoint"):
+        _log.error("OIDC id_token cannot be verified without jwks_uri or userinfo_endpoint")
+        raise HTTPException(status_code=500, detail="OIDC JWKS endpoint is not configured")
 
     if endpoints.get("userinfo_endpoint") and access_token:
         try:
@@ -461,11 +492,17 @@ def process_oidc_callback(request: Request, code: str, state: str) -> tuple[Auth
                 timeout=10.0,
             )
             if ui_resp.status_code == 200:
-                claims.update(ui_resp.json())
+                ui_claims = ui_resp.json()
+                ui_sub = ui_claims.get("sub")
+                if id_token_sub is not None and ui_sub is not None and str(ui_sub) != id_token_sub:
+                    raise HTTPException(status_code=401, detail="OIDC subject mismatch")
+                claims.update(ui_claims)
             else:
                 _log.warning(
                     "OIDC userinfo responded with %s: %s", ui_resp.status_code, ui_resp.text
                 )
+        except HTTPException:
+            raise
         except Exception as exc:
             _log.warning("OIDC userinfo fetch failed: %s", exc)
 
