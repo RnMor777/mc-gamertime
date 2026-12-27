@@ -1,5 +1,5 @@
 # --- stage 1: build frontend ---
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS web-build
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web-build
 WORKDIR /web
 COPY web/package*.json ./
 RUN npm ci
@@ -12,14 +12,14 @@ RUN npm run build
 # imports). Exported with hashes so stage 3 installs exactly the locked files.
 # uv needs an interpreter to validate the lock, so run it on the same Python
 # base as the runtime stage rather than in the (Python-less) uv image.
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS deps
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS deps
 COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /usr/local/bin/uv
 WORKDIR /api
 COPY api/pyproject.toml api/uv.lock ./
 RUN ["uv", "export", "--locked", "--no-default-groups", "--group", "selfhost", "--format", "requirements-txt", "--quiet", "--output-file", "/requirements.txt"]
 
 # --- stage 3: runtime ---
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS app
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS app
 WORKDIR /app
 
 # sqlite3 CLI is required by the disaster-recovery runbook
@@ -37,7 +37,7 @@ WORKDIR /app
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends sqlite3 libzstd1=1.5.7+dfsg-1+deb13u1 \
+    && apt-get install -y --no-install-recommends sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=deps /requirements.txt .
